@@ -1,0 +1,6 @@
+apiVersion: v2
+name: harbor-scanner-devguard
+description: Harbor pluggable scanner adapter that integrates DevGuard as a vulnerability scanner
+version: 0.1.0
+appVersion: "1.0.0"
+type: application

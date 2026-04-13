@@ -1,0 +1,35 @@
+replicaCount: 1
+
+image:
+  repository: harbor-scanner-devguard
+  tag: latest
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 8080
+
+# DevGuard connection
+devguard:
+  apiURL: ""        # required — e.g. https://devguard.example.com
+  orgSlug: ""       # required — default organization slug
+
+# Adapter authentication (shared secret Harbor sends to us)
+adapterBearerToken: ""
+
+# Provide secrets via an existing Secret instead of values above.
+# The Secret must contain keys: DEVGUARD_API_TOKEN, and optionally
+# ADAPTER_BEARER_TOKEN.
+existingSecret: ""
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

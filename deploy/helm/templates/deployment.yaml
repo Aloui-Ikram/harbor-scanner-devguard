@@ -1,0 +1,69 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "harbor-scanner-devguard.fullname" . }}
+  labels:
+    {{- include "harbor-scanner-devguard.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "harbor-scanner-devguard.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "harbor-scanner-devguard.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "harbor-scanner-devguard.fullname" . }}
+      containers:
+        - name: scanner-adapter
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: LISTEN_ADDR
+              value: ":8080"
+            - name: DEVGUARD_API_URL
+              value: {{ required "devguard.apiURL is required" .Values.devguard.apiURL | quote }}
+            - name: DEVGUARD_ORG_SLUG
+              value: {{ required "devguard.orgSlug is required" .Values.devguard.orgSlug | quote }}
+            - name: DEVGUARD_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret | default (include "harbor-scanner-devguard.fullname" .) }}
+                  key: DEVGUARD_API_TOKEN
+            - name: ADAPTER_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret | default (include "harbor-scanner-devguard.fullname" .) }}
+                  key: ADAPTER_BEARER_TOKEN
+                  optional: true
+          livenessProbe:
+            httpGet:
+              path: /probe/healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /probe/readyz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
