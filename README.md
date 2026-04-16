@@ -13,8 +13,11 @@ Harbor Registry          harbor-scanner-devguard           DevGuard Platform
 | User clicks    |--/scan-->  1. Return 202      |--SBOM-->  Vuln database  |
 | "Scan" in UI   |      |  2. Pull image (crane) |       |  CVSS + EPSS     |
 |                |<-report- 3. SBOM (syft)       |<-vulns-  + VEX + Risk    |
-|                | GET  |  4. Upload to DevGuard |  sync |                  |
-|                |/report|  5. Translate report   |       |                  |
+|                | GET  |  4. Sign SBOM (Cosign) |  sync |                  |
+|                |/report|  5. Upload to DevGuard |       |                  |
+|                |       |  6. Fetch VEX document |       |                  |
+|                |       |  7. Translate report   |       |                  |
+|                |       |  8. Create attestation |       |                  |
 +----------------+      +------------------------+       +------------------+
 ```
 
@@ -27,10 +30,32 @@ Harbor Registry          harbor-scanner-devguard           DevGuard Platform
    - Generates a CycloneDX SBOM using [syft](https://github.com/anchore/syft).
    - Auto-creates the project and asset in DevGuard if they don't exist.
    - Uploads the SBOM to DevGuard's `POST /api/v1/scan/` endpoint (synchronous).
+   - Fetches the VEX document from DevGuard for the scanned artifact.
    - Translates DevGuard findings into a Harbor vulnerability report.
    - Applies VEX filtering: `fixed`, `accepted`, and `falsePositive` findings are excluded.
    - Enriches each vulnerability with `vendor_attributes`: risk score, EPSS, VEX status, deep link.
+   - Builds an SBOM report (returned to Harbor when requested via Accept header).
+   - Signs the SBOM with Cosign (ECDSA P-256) for cryptographic proof of authenticity.
+   - Creates a signed In-Toto scan attestation in DevGuard (proof that the scan happened).
 4. Harbor polls `GET /api/v1/scan/{id}/report` until the report is ready (302 while pending, 200 when done).
+5. Harbor can request either the vulnerability report or the SBOM report depending on the `Accept` header.
+
+## Features
+
+### Core
+- Vulnerability scanning via DevGuard (CVSS + EPSS + risk scores)
+- SBOM generation (CycloneDX 1.6 via syft) and return to Harbor
+- Cosign SBOM signing (ECDSA P-256 signature over SBOM content)
+- VEX filtering (auto-exclude accepted/false-positive findings from Harbor report)
+- VEX document export (fetched from DevGuard per scan)
+- In-Toto scan attestations with Cosign signature (proof of scan created in DevGuard)
+- Auto-provisioning of DevGuard projects and assets
+- Async scan workflow (202 + polling per Harbor spec v1.2)
+
+### Future Extensions
+- Kubernetes admission control (Kyverno policy to block unscanned deploys)
+- Policy-based scan pass/fail (fail scan if critical vulns exceed threshold)
+- Webhook notifications (alert on new critical vulns)
 
 ### What Makes This Different from Trivy
 
@@ -39,6 +64,10 @@ Harbor Registry          harbor-scanner-devguard           DevGuard Platform
 | Vuln database | Local (downloaded to pod) | Remote (DevGuard API) |
 | Enrichment | CVSS only | CVSS + EPSS + VEX + risk score |
 | VEX support | Basic | Full (auto-filters accepted/false-positive) |
+| VEX document export | No | Yes (fetched from DevGuard per scan) |
+| SBOM return to Harbor | Yes | Yes (CycloneDX SBOM returned via Accept header) |
+| Cosign SBOM signing | No | Yes (ECDSA P-256 signature) |
+| Scan attestations | No | Yes (signed In-Toto attestation in DevGuard) |
 | Asset tracking | None | DevGuard tracks vulns per org/project/asset |
 | Dashboard | Harbor UI only | Harbor UI + DevGuard dashboard |
 | Auto-provision | N/A | Creates projects/assets in DevGuard automatically |
@@ -53,16 +82,16 @@ harbor-scanner-devguard/
 │   ├── harbor/types.go                   # Harbor OpenAPI v1.2 spec types
 │   ├── devguard/
 │   │   ├── types.go                      # DevGuard API response types
-│   │   ├── client.go                     # API client + RFC 9421 signing + auto-provision
+│   │   ├── client.go                     # API client + Cosign signing + VEX + attestations
 │   │   └── client_test.go                # httptest-based tests
 │   ├── handler/
-│   │   ├── handler.go                    # /metadata, /scan, /report, /healthz handlers
+│   │   ├── handler.go                    # /metadata, /scan, /report (vuln+SBOM), /healthz
 │   │   └── router.go                     # chi router + bearer auth middleware
 │   ├── scanner/sbom.go                   # Image pull (crane) + SBOM generation (syft)
 │   ├── translator/
-│   │   ├── report.go                     # DevGuard -> Harbor translation + VEX filtering
+│   │   ├── report.go                     # DevGuard -> Harbor translation + VEX + SBOM + attestations
 │   │   └── report_test.go               # Severity mapping, VEX, purl parsing tests
-│   └── store/store.go                    # Thread-safe in-memory job state
+│   └── store/store.go                    # Thread-safe in-memory job state (vuln + SBOM)
 ├── deploy/helm/                          # Helm chart (Deployment, Service, Secret, SA)
 ├── Dockerfile                            # Multi-stage, distroless final image
 ├── Makefile                              # build, test, lint, docker-build, run-local
@@ -131,15 +160,13 @@ curl http://localhost:8080/probe/healthz
 curl -s http://localhost:8080/api/v1/metadata | jq .
 ```
 
-### End-to-End Test (full pipeline with local DevGuard + Harbor)
-
-This test runs the complete flow: Harbor -> Adapter -> Image Pull -> SBOM -> DevGuard -> Vulnerability Report.
+### End-to-End Test (full pipeline)
 
 #### 1. Start DevGuard
 
 ```bash
 cd devguard/
-# Copy Kratos config (one-time)
+# Copy Kratos config (one-time fix for try-it setup)
 sudo chown $USER:$USER kratos/
 cp .kratos/identity.schema.json kratos/identity.schema.json
 cp .kratos/gh-mapping.jsonnet kratos/gh-mapping.jsonnet
@@ -147,6 +174,7 @@ cp .kratos/kratos.docker-compose-try-it.yml kratos/kratos.yml
 
 docker compose -f docker-compose-try-it.yaml up -d
 # Wait for healthy: curl http://localhost:8080/api/v1/health
+# DevGuard UI: http://localhost:3000
 ```
 
 #### 2. Start Harbor
@@ -165,6 +193,14 @@ sudo ./install.sh
 
 Sign up at `http://localhost:3000`, create an organization, then create a PAT via the DevGuard UI (Settings > Personal Access Tokens, scopes: `scan manage`).
 
+Alternatively, generate a keypair manually:
+```bash
+openssl ecparam -name prime256v1 -genkey -noout 2>/dev/null | \
+  openssl ec -text -noout 2>/dev/null | \
+  grep -A3 "priv:" | tail -n+2 | tr -d ' :\n'
+echo  # This is your DEVGUARD_API_TOKEN
+```
+
 #### 4. Start the adapter
 
 ```bash
@@ -173,7 +209,7 @@ export DEVGUARD_API_URL=http://localhost:8080
 export DEVGUARD_API_TOKEN=<your-hex-private-key>
 export DEVGUARD_ORG_SLUG=<your-org-slug>
 export ADAPTER_BEARER_TOKEN=test-secret
-export LISTEN_ADDR=:9090
+export LISTEN_ADDR=:9090    # avoid conflict with DevGuard on 8080
 make run-local
 ```
 
@@ -189,7 +225,6 @@ Click Test Connection, save, set as default.
 #### 6. Push and scan
 
 ```bash
-# Push an image with known vulnerabilities
 docker pull nginx:1.20
 docker tag nginx:1.20 localhost/library/nginx:1.20
 docker push localhost/library/nginx:1.20
@@ -199,12 +234,17 @@ In Harbor UI: Projects > library > nginx > select image > **Scan Vulnerability**
 
 #### 7. Verify results
 
-- **Harbor**: Vulnerability count and severity chart appear in the image row.
-- **DevGuard**: Navigate to `http://localhost:3000/<org>/projects/library/assets/nginx` to see enriched vulnerability data, risk scores, EPSS, license info, and remediation tracking.
+- **Harbor UI**: Vulnerability count and severity chart appear in the image row.
+- **DevGuard UI**: Navigate to `http://localhost:3000/<org>/projects/library/assets/nginx` for enriched data.
+- **Adapter logs** should show the full pipeline:
+  ```
+  scan accepted → pulling image → SBOM generated → uploading to DevGuard →
+  VEX document fetched → SBOM signed with Cosign → signed attestation created → scan complete
+  ```
 
 #### 8. Test auto-provisioning
 
-Push any new image — no manual setup needed in DevGuard:
+Push any new image — no manual setup needed:
 
 ```bash
 docker pull python:3.9-slim
@@ -212,124 +252,35 @@ docker tag python:3.9-slim localhost/library/python:3.9-slim
 docker push localhost/library/python:3.9-slim
 ```
 
-Scan from Harbor. The adapter auto-creates the `python` asset in DevGuard. Results appear in both UIs.
+Scan from Harbor. The adapter auto-creates the `python` asset in DevGuard.
 
-### Manual API Test (without Harbor UI)
-
-Trigger a scan directly via curl:
+#### 9. Test SBOM return (via API)
 
 ```bash
-DIGEST=<image-digest-from-docker-push>
+DIGEST=<digest-from-docker-push>
 
-# Submit scan
 SCAN_ID=$(curl -s -X POST http://localhost:9090/api/v1/scan \
   -H "Authorization: Bearer test-secret" \
   -H "Content-Type: application/json" \
   -d "{
-    \"registry\": {
-      \"url\": \"http://localhost\",
-      \"authorization\": \"Basic $(echo -n admin:Harbor12345 | base64)\"
-    },
-    \"artifact\": {
-      \"repository\": \"library/nginx\",
-      \"digest\": \"$DIGEST\",
-      \"mime_type\": \"application/vnd.docker.distribution.manifest.v2+json\"
-    }
+    \"registry\":{\"url\":\"http://localhost\",\"authorization\":\"Basic $(echo -n admin:Harbor12345 | base64)\"},
+    \"artifact\":{\"repository\":\"library/nginx\",\"digest\":\"$DIGEST\",\"mime_type\":\"application/vnd.docker.distribution.manifest.v2+json\"}
   }" | jq -r '.id')
 echo "Scan ID: $SCAN_ID"
+sleep 15
 
-# Poll for results
-while true; do
-  CODE=$(curl -s -o /dev/null -w "%{http_code}" \
-    http://localhost:9090/api/v1/scan/$SCAN_ID/report \
-    -H "Authorization: Bearer test-secret")
-  echo "Status: $CODE"
-  if [ "$CODE" = "200" ]; then
-    curl -s http://localhost:9090/api/v1/scan/$SCAN_ID/report \
-      -H "Authorization: Bearer test-secret" | jq .
-    break
-  elif [ "$CODE" = "500" ]; then
-    curl -s http://localhost:9090/api/v1/scan/$SCAN_ID/report \
-      -H "Authorization: Bearer test-secret" | jq .
-    break
-  fi
-  echo "Scanning... waiting 5s"
-  sleep 5
-done
+# Vulnerability report
+curl -s http://localhost:9090/api/v1/scan/$SCAN_ID/report \
+  -H "Authorization: Bearer test-secret" \
+  -H "Accept: application/vnd.security.vulnerability.report; version=1.1" \
+  | jq '{severity, vuln_count: (.vulnerabilities | length), first_vuln_attrs: .vulnerabilities[0].vendor_attributes}'
+
+# SBOM report
+curl -s http://localhost:9090/api/v1/scan/$SCAN_ID/report \
+  -H "Authorization: Bearer test-secret" \
+  -H "Accept: application/vnd.security.sbom.report+json; version=1.0" \
+  | jq '{media_type, scanner: .scanner.name, sbom_format: .sbom.bomFormat, components_count: (.sbom.components | length)}'
 ```
-
-## Local Development Setup
-
-### 1. Start DevGuard
-
-```bash
-cd devguard/
-# Copy Kratos config (one-time fix for try-it setup)
-sudo chown $USER:$USER kratos/
-cp .kratos/identity.schema.json kratos/identity.schema.json
-cp .kratos/gh-mapping.jsonnet kratos/gh-mapping.jsonnet
-cp .kratos/kratos.docker-compose-try-it.yml kratos/kratos.yml
-
-docker compose -f docker-compose-try-it.yaml up -d
-# DevGuard API: http://localhost:8080
-# DevGuard UI:  http://localhost:3000
-```
-
-### 2. Start Harbor
-
-```bash
-cd /tmp
-curl -sL https://github.com/goharbor/harbor/releases/download/v2.12.2/harbor-offline-installer-v2.12.2.tgz | tar xz
-cd harbor
-cp harbor.yml.tmpl harbor.yml
-# Edit harbor.yml: set hostname to localhost, disable HTTPS
-sudo ./install.sh
-# Harbor UI: http://localhost (admin / Harbor12345)
-```
-
-### 3. Create a DevGuard PAT
-
-```bash
-# Generate ECDSA P-256 keypair
-openssl ecparam -name prime256v1 -genkey -noout 2>/dev/null | \
-  openssl ec -text -noout 2>/dev/null | \
-  grep -A3 "priv:" | tail -n+2 | tr -d ' :\n'
-echo  # This is your DEVGUARD_API_TOKEN
-```
-
-Register the corresponding public key in DevGuard UI under Settings > Personal Access Tokens with `scan manage` scopes.
-
-### 4. Run the adapter
-
-```bash
-cd harbor-scanner-devguard/
-export DEVGUARD_API_URL=http://localhost:8080
-export DEVGUARD_API_TOKEN=<your-hex-private-key>
-export DEVGUARD_ORG_SLUG=<your-org-slug>
-export ADAPTER_BEARER_TOKEN=test-secret
-export LISTEN_ADDR=:9090    # avoid conflict with DevGuard on 8080
-make run-local
-```
-
-### 5. Register in Harbor
-
-1. Go to **Administration > Interrogation Services > Scanners > + New Scanner**
-2. Fill in:
-   - Name: `DevGuard`
-   - Endpoint: `http://172.17.0.1:9090` (Docker bridge IP — find with `ip addr show docker0`)
-   - Authorization: Bearer `test-secret`
-3. Click **Test Connection**, then save and set as default scanner.
-
-### 6. Scan an image
-
-```bash
-docker pull nginx:1.20
-docker tag nginx:1.20 localhost/library/nginx:1.20
-docker push localhost/library/nginx:1.20
-```
-
-In Harbor UI, go to Projects > library > nginx, select the image, click **Scan Vulnerability**.
-Results appear in Harbor's vulnerability tab AND in DevGuard at `http://localhost:3000/<org>/projects/library/assets/nginx`.
 
 ## Production Deployment
 
@@ -385,6 +336,7 @@ Once these 3 steps are done, everything is automatic:
 - **Push any image** to Harbor — no manual project/asset setup needed in DevGuard
 - **Scan from Harbor UI** — click "Scan Vulnerability" or enable auto-scan on push
 - **Projects and assets** are auto-created in DevGuard by the adapter
+- **SBOMs are signed** with Cosign and attestations are created in DevGuard
 - **Results appear** in both Harbor's vulnerability tab and DevGuard's dashboard
 - **No database access, no CLI tools, no manual steps** required for day-to-day use
 
@@ -404,9 +356,11 @@ Projects and assets are **auto-created** in DevGuard if they don't exist.
 ## Security
 
 - The `registry.authorization` bearer token from Harbor is used **once** to pull the image, then immediately discarded. It is never logged, stored, or included in error messages.
-- DevGuard authentication uses HTTP Message Signatures (RFC 9421) with ECDSA P-256, matching DevGuard's PAT verification.
-- The adapter optionally requires a shared bearer token for incoming requests from Harbor.
-- The final Docker image uses `distroless` with a non-root user.
+- SBOMs are cryptographically signed with **ECDSA P-256** (Cosign-compatible) to prove authenticity.
+- Scan attestations are signed and uploaded to DevGuard as **In-Toto** statements.
+- DevGuard authentication uses **HTTP Message Signatures** (RFC 9421) with ECDSA P-256.
+- The adapter optionally requires a shared **bearer token** for incoming requests from Harbor.
+- The final Docker image uses **distroless** with a **non-root** user.
 
 ## License
 

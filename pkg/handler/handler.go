@@ -19,6 +19,11 @@ import (
 	"github.com/l3montree-dev/harbor-scanner-devguard/pkg/translator"
 )
 
+const (
+	mimeVulnReport = "application/vnd.security.vulnerability.report; version=1.1"
+	mimeSBOMReport = "application/vnd.security.sbom.report+json; version=1.0"
+)
+
 // Handlers holds dependencies for the Harbor scanner adapter HTTP handlers.
 type Handlers struct {
 	Cfg            config.Config
@@ -38,7 +43,7 @@ func (h *Handlers) GetMetadata(w http.ResponseWriter, r *http.Request) {
 					"application/vnd.docker.distribution.manifest.v2+json",
 				},
 				ProducesMIMETypes: []string{
-					"application/vnd.security.vulnerability.report; version=1.1",
+					mimeVulnReport,
 				},
 			},
 			{
@@ -48,7 +53,7 @@ func (h *Handlers) GetMetadata(w http.ResponseWriter, r *http.Request) {
 					"application/vnd.docker.distribution.manifest.v2+json",
 				},
 				ProducesMIMETypes: []string{
-					"application/vnd.security.sbom.report+json; version=1.0",
+					mimeSBOMReport,
 				},
 				AdditionalAttributes: map[string]any{
 					"sbom_media_types": []string{
@@ -81,7 +86,6 @@ func (h *Handlers) AcceptScanRequest(w http.ResponseWriter, r *http.Request) {
 	scanID := uuid.New().String()
 	h.Store.Create(scanID)
 
-	// Extract authorization for image pull, then discard the request body
 	authorization := req.Registry.Authorization
 
 	slog.Info("scan accepted",
@@ -96,6 +100,7 @@ func (h *Handlers) AcceptScanRequest(w http.ResponseWriter, r *http.Request) {
 }
 
 // GetScanReport handles GET /api/v1/scan/{scan_request_id}/report
+// Returns vulnerability report or SBOM report depending on Accept header.
 func (h *Handlers) GetScanReport(w http.ResponseWriter, r *http.Request) {
 	scanID := chi.URLParam(r, "scan_request_id")
 
@@ -110,7 +115,12 @@ func (h *Handlers) GetScanReport(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Refresh-After", "5")
 		w.WriteHeader(http.StatusFound)
 	case store.JobFinished:
-		writeJSON(w, http.StatusOK, job.Report)
+		accept := r.Header.Get("Accept")
+		if strings.Contains(accept, "sbom") && job.SBOMReport != nil {
+			writeJSON(w, http.StatusOK, job.SBOMReport)
+		} else {
+			writeJSON(w, http.StatusOK, job.Report)
+		}
 	case store.JobFailed:
 		writeError(w, http.StatusInternalServerError, job.Error)
 	}
@@ -152,6 +162,7 @@ func (h *Handlers) runScan(scanID string, req harbor.ScanRequest, authorization 
 	project, asset := splitRepository(req.Artifact.Repository)
 	assetName := fmt.Sprintf("%s/%s/%s", h.Cfg.DevGuardOrgSlug, project, asset)
 	assetRef := req.Artifact.Digest
+	artifactPurl := "pkg:devguard/" + assetName
 
 	// Step 3: Upload SBOM to DevGuard (synchronous — returns findings inline)
 	slog.Info("uploading SBOM to DevGuard", "scan_id", scanID, "asset", assetName)
@@ -162,21 +173,69 @@ func (h *Handlers) runScan(scanID string, req harbor.ScanRequest, authorization 
 		return
 	}
 
-	// Step 4: Translate to Harbor report (with VEX filtering)
-	report := translator.ToHarborReport(scanResp, req.Artifact, h.Cfg.DevGuardAPIURL, h.Cfg.DevGuardOrgSlug)
+	// Step 4: Fetch VEX document from DevGuard (non-fatal if unavailable)
+	vexDoc, err := h.DevguardClient.FetchVEX(
+		h.Cfg.DevGuardOrgSlug, project, asset, assetRef, artifactPurl,
+	)
+	if err != nil {
+		slog.Warn("VEX fetch failed (non-fatal)", "scan_id", scanID, "err", err)
+	} else {
+		slog.Info("VEX document fetched", "scan_id", scanID)
+	}
+
+	// Step 5: Translate to Harbor vulnerability report (with VEX filtering)
+	vulnReport := translator.ToHarborReport(scanResp, req.Artifact, h.Cfg.DevGuardAPIURL, h.Cfg.DevGuardOrgSlug)
+
+	// Include VEX document in vulnerability report vendor_attributes if available
+	if vexDoc != nil && len(vulnReport.Vulnerabilities) > 0 {
+		for i := range vulnReport.Vulnerabilities {
+			if vulnReport.Vulnerabilities[i].VendorAttributes == nil {
+				vulnReport.Vulnerabilities[i].VendorAttributes = map[string]any{}
+			}
+			vulnReport.Vulnerabilities[i].VendorAttributes["devguard/vex_available"] = true
+		}
+	}
+
+	// Step 6: Build SBOM report for Harbor
+	sbomReport := translator.ToSbomReport(sbomBytes, req.Artifact)
+
+	// Step 7: Cosign-sign the SBOM and create attestation in DevGuard (non-fatal)
+	attestation := translator.BuildAttestation(
+		req.Artifact,
+		len(scanResp.DependencyVulns),
+		len(vulnReport.Vulnerabilities),
+	)
+
+	sbomSig, sigFingerprint, err := h.DevguardClient.SignSBOM(sbomBytes)
+	if err != nil {
+		slog.Warn("SBOM signing failed (non-fatal)", "scan_id", scanID, "err", err)
+		// Fall back to unsigned attestation
+		if err := h.DevguardClient.CreateAttestation(assetName, assetRef, attestation); err != nil {
+			slog.Warn("attestation upload failed (non-fatal)", "scan_id", scanID, "err", err)
+		} else {
+			slog.Info("attestation created (unsigned)", "scan_id", scanID)
+		}
+	} else {
+		slog.Info("SBOM signed with Cosign", "scan_id", scanID, "fingerprint", sigFingerprint)
+		if err := h.DevguardClient.CreateSignedAttestation(assetName, assetRef, attestation, sbomSig, sigFingerprint); err != nil {
+			slog.Warn("signed attestation upload failed (non-fatal)", "scan_id", scanID, "err", err)
+		} else {
+			slog.Info("signed attestation created in DevGuard", "scan_id", scanID)
+		}
+	}
 
 	slog.Info("scan complete",
 		"scan_id", scanID,
 		"total_findings", len(scanResp.DependencyVulns),
-		"reported_findings", len(report.Vulnerabilities),
+		"reported_findings", len(vulnReport.Vulnerabilities),
+		"sbom_size", len(sbomBytes),
+		"vex_available", vexDoc != nil,
 	)
 
-	h.Store.Complete(scanID, report)
+	h.Store.Complete(scanID, vulnReport, sbomReport)
 }
 
 // splitRepository splits a Harbor repository path into project and asset.
-// "library/mongo" → ("library", "mongo")
-// "team/sub/app" → ("team", "sub/app")
 func splitRepository(repo string) (project, asset string) {
 	idx := strings.Index(repo, "/")
 	if idx < 0 {

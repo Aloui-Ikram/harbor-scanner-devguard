@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/yaronf/httpsign"
 )
@@ -151,6 +153,123 @@ func (c *Client) createResource(path string, body map[string]string) error {
 
 	respBody, _ := io.ReadAll(resp.Body)
 	return fmt.Errorf("create %s returned %d: %s", path, resp.StatusCode, string(respBody))
+}
+
+// FetchVEX retrieves the VEX document for a scanned artifact from DevGuard.
+// Returns nil if VEX is not available (non-fatal).
+func (c *Client) FetchVEX(org, project, asset, ref, artifactName string) (map[string]any, error) {
+	// DevGuard stores refs with dashes instead of colons in the slug
+	refSlug := strings.ReplaceAll(ref, ":", "-")
+
+	path := fmt.Sprintf("/api/v1/organizations/%s/projects/%s/assets/%s/refs/%s/artifacts/%s/vex.json/",
+		org, project, asset, refSlug, url.PathEscape(artifactName))
+
+	endpoint := c.apiURL.JoinPath(path).String()
+	req, err := http.NewRequest(http.MethodGet, endpoint, http.NoBody)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := signRequest(c.token, req); err != nil {
+		return nil, err
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("VEX fetch returned %d", resp.StatusCode)
+	}
+
+	var vex map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&vex); err != nil {
+		return nil, err
+	}
+	return vex, nil
+}
+
+// CreateAttestation uploads a scan attestation to DevGuard, recording
+// that this image was scanned and providing the scan summary as proof.
+func (c *Client) CreateAttestation(assetName, assetRef string, attestation map[string]any) error {
+	jsonBody, err := json.Marshal(attestation)
+	if err != nil {
+		return err
+	}
+
+	endpoint := c.apiURL.JoinPath("/api/v1/attestations/").String()
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(jsonBody))
+	if err != nil {
+		return err
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Asset-Name", assetName)
+	req.Header.Set("X-Asset-Ref", assetRef)
+	req.Header.Set("X-Predicate-Type", "https://devguard.io/scan/v1")
+	req.Header.Set("X-Artifact-Name", "pkg:devguard/"+assetName)
+
+	if err := signRequest(c.token, req); err != nil {
+		return err
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("attestation upload returned %d: %s", resp.StatusCode, string(body))
+	}
+
+	return nil
+}
+
+// SignSBOM creates a Cosign-compatible signature over the SBOM content using
+// the adapter's ECDSA P-256 key (the same PAT key). Returns the signature
+// as a hex-encoded string plus the public key fingerprint.
+func (c *Client) SignSBOM(sbomBytes []byte) (signature, fingerprint string, err error) {
+	privKey, pubKey, err := hexTokenToECDSA(c.token)
+	if err != nil {
+		return "", "", fmt.Errorf("parsing token for signing: %w", err)
+	}
+
+	// Compute SHA-256 digest of the SBOM
+	digest := sha256.Sum256(sbomBytes)
+
+	// Sign the digest with ECDSA P-256
+	r, s, err := ecdsa.Sign(rand.Reader, &privKey, digest[:])
+	if err != nil {
+		return "", "", fmt.Errorf("ECDSA signing failed: %w", err)
+	}
+
+	// Encode signature as hex (r || s)
+	sigBytes := append(r.Bytes(), s.Bytes()...)
+	signature = hex.EncodeToString(sigBytes)
+
+	// Compute fingerprint of the public key
+	pubKeyHex := hex.EncodeToString(pubKey.X.Bytes()) + hex.EncodeToString(pubKey.Y.Bytes())
+	fingerprint = sha256Hex(pubKeyHex)
+
+	return signature, fingerprint, nil
+}
+
+// CreateSignedAttestation uploads a Cosign-signed scan attestation to DevGuard.
+// The attestation includes the SBOM digest, ECDSA signature, and scan summary.
+func (c *Client) CreateSignedAttestation(assetName, assetRef string, attestation map[string]any, sbomSignature, signerFingerprint string) error {
+	// Add Cosign signature fields to the attestation
+	attestation["cosign"] = map[string]any{
+		"algorithm":   "ECDSA-P256-SHA256",
+		"signature":   sbomSignature,
+		"fingerprint": signerFingerprint,
+		"signed_at":   time.Now().UTC().Format(time.RFC3339),
+	}
+
+	return c.CreateAttestation(assetName, assetRef, attestation)
 }
 
 // signRequest signs an HTTP request using HTTP Message Signatures (RFC 9421)

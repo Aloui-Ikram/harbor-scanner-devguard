@@ -14,12 +14,12 @@ const (
 )
 
 // Job holds the state of a single scan request.
-// Report is stored as any to avoid import cycles with the harbor package.
-// Handlers cast it back to *harbor.HarborVulnerabilityReport.
+// Report and SBOMReport are stored as any to avoid import cycles.
 type Job struct {
-	Status JobStatus
-	Report any
-	Error  string
+	Status     JobStatus
+	Report     any    // *harbor.HarborVulnerabilityReport
+	SBOMReport any    // *harbor.HarborSbomReport
+	Error      string
 }
 
 // Store is a thread-safe in-memory store keyed by scan_request_id.
@@ -41,13 +41,14 @@ func (s *Store) Create(id string) {
 	s.jobs[id] = &Job{Status: JobPending}
 }
 
-// Complete stores a finished vulnerability report for the given scan ID.
-func (s *Store) Complete(id string, report any) {
+// Complete stores finished reports for the given scan ID.
+func (s *Store) Complete(id string, report, sbomReport any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if j, ok := s.jobs[id]; ok {
 		j.Status = JobFinished
 		j.Report = report
+		j.SBOMReport = sbomReport
 	}
 }
 

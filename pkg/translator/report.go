@@ -1,6 +1,7 @@
 package translator
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -108,6 +109,41 @@ func translateVuln(dv devguard.DependencyVuln, devguardURL, orgSlug string) harb
 		Links:            links,
 		PreferredCVSS:    cvss,
 		VendorAttributes: vendorAttrs,
+	}
+}
+
+// ToSbomReport builds a Harbor SBOM report from the raw CycloneDX SBOM bytes.
+func ToSbomReport(sbomBytes []byte, artifact harbor.Artifact) *harbor.HarborSbomReport {
+	var sbomData map[string]any
+	json.Unmarshal(sbomBytes, &sbomData)
+
+	return &harbor.HarborSbomReport{
+		GeneratedAt: time.Now().UTC(),
+		Artifact:    artifact,
+		Scanner:     ScannerInfo(),
+		MediaType:   "application/vnd.cyclonedx+json",
+		SBOM:        sbomData,
+	}
+}
+
+// BuildAttestation creates an In-Toto-style scan attestation payload.
+func BuildAttestation(artifact harbor.Artifact, vulnCount, filteredCount int) map[string]any {
+	return map[string]any{
+		"_type":         "https://in-toto.io/Statement/v0.1",
+		"predicateType": "https://devguard.io/scan/v1",
+		"subject": []map[string]any{
+			{
+				"name":   artifact.Repository,
+				"digest": map[string]string{"sha256": strings.TrimPrefix(artifact.Digest, "sha256:")},
+			},
+		},
+		"predicate": map[string]any{
+			"scanner":              "DevGuard",
+			"scannerVersion":       "1.0.0",
+			"timestamp":            time.Now().UTC().Format(time.RFC3339),
+			"totalVulnerabilities": vulnCount,
+			"reportedAfterVEX":     filteredCount,
+		},
 	}
 }
 
