@@ -27,9 +27,9 @@ Harbor Registry          harbor-scanner-devguard           DevGuard Platform
 2. The adapter returns `202 Accepted` with a scan ID immediately.
 3. A background goroutine:
    - Pulls the container image using the provided bearer token (used once, then dropped).
-   - Generates a CycloneDX SBOM using [syft](https://github.com/anchore/syft).
+   - Generates two SBOM formats from a single syft analysis: **CycloneDX** (uploaded to DevGuard, which prefers it) and **SPDX** (returned to Harbor, which requires it — see note below).
    - Auto-creates the project and asset in DevGuard if they don't exist.
-   - Uploads the SBOM to DevGuard's `POST /api/v1/scan/` endpoint (synchronous).
+   - Uploads the CycloneDX SBOM to DevGuard's `POST /api/v1/scan/` endpoint (synchronous).
    - Fetches the VEX document from DevGuard for the scanned artifact.
    - Translates DevGuard findings into a Harbor vulnerability report.
    - Applies VEX filtering: `fixed`, `accepted`, and `falsePositive` findings are excluded.
@@ -44,13 +44,17 @@ Harbor Registry          harbor-scanner-devguard           DevGuard Platform
 
 ### Core
 - Vulnerability scanning via DevGuard (CVSS + EPSS + risk scores)
-- SBOM generation (CycloneDX 1.6 via syft) and return to Harbor
-- Cosign SBOM signing (ECDSA P-256 signature over SBOM content)
+- Dual-format SBOM generation from one syft pass: **CycloneDX 1.6** (for DevGuard) and **SPDX JSON** (for Harbor)
+- Cosign SBOM signing of the CycloneDX SBOM (ECDSA P-256 signature)
 - VEX filtering (auto-exclude accepted/false-positive findings from Harbor report)
 - VEX document export (fetched from DevGuard per scan)
 - In-Toto scan attestations with Cosign signature (proof of scan created in DevGuard)
 - Auto-provisioning of DevGuard projects and assets
 - Async scan workflow (202 + polling per Harbor spec v1.2)
+
+### Why two SBOM formats?
+
+Harbor v2.12 hard-codes `application/spdx+json` as the only SBOM media type it will store as an OCI accessory artifact ([harbor source](https://github.com/goharbor/harbor/blob/v2.12.2/src/pkg/scan/sbom/sbom.go#L49)). DevGuard, on the other hand, consumes CycloneDX. Rather than force a user to choose, the adapter generates the image SBOM once with syft and encodes it into both formats: CycloneDX goes to DevGuard, SPDX goes to Harbor. Same component list, both tools happy.
 
 ### Future Extensions
 - Kubernetes admission control (Kyverno policy to block unscanned deploys)
@@ -65,7 +69,7 @@ Harbor Registry          harbor-scanner-devguard           DevGuard Platform
 | Enrichment | CVSS only | CVSS + EPSS + VEX + risk score |
 | VEX support | Basic | Full (auto-filters accepted/false-positive) |
 | VEX document export | No | Yes (fetched from DevGuard per scan) |
-| SBOM return to Harbor | Yes | Yes (CycloneDX SBOM returned via Accept header) |
+| SBOM return to Harbor | Yes | Yes (SPDX SBOM stored as OCI accessory + CycloneDX also available via Accept header) |
 | Cosign SBOM signing | No | Yes (ECDSA P-256 signature) |
 | Scan attestations | No | Yes (signed In-Toto attestation in DevGuard) |
 | Asset tracking | None | DevGuard tracks vulns per org/project/asset |
@@ -87,7 +91,7 @@ harbor-scanner-devguard/
 │   ├── handler/
 │   │   ├── handler.go                    # /metadata, /scan, /report (vuln+SBOM), /healthz
 │   │   └── router.go                     # chi router + bearer auth middleware
-│   ├── scanner/sbom.go                   # Image pull (crane) + SBOM generation (syft)
+│   ├── scanner/sbom.go                   # Image pull (crane) + dual-format SBOM generation (syft → CycloneDX + SPDX)
 │   ├── translator/
 │   │   ├── report.go                     # DevGuard -> Harbor translation + VEX + SBOM + attestations
 │   │   └── report_test.go               # Severity mapping, VEX, purl parsing tests
@@ -116,6 +120,7 @@ All configuration is via environment variables:
 | `DEVGUARD_ORG_SLUG` | yes | -- | DevGuard organization slug |
 | `ADAPTER_BEARER_TOKEN` | no | -- | Shared secret for Harbor-to-adapter auth |
 | `LISTEN_ADDR` | no | `:8080` | Address to bind the HTTP server |
+| `ENABLE_SBOM_CAPABILITY` | no | `true` | Advertise the SBOM capability in `/metadata`. Set to `false` when registering against Harbor < v2.11, which rejects scanner metadata containing the unknown `sbom` capability type. |
 
 ## Build
 
