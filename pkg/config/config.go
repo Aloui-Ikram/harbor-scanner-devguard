@@ -16,15 +16,19 @@ type Config struct {
 
 	// Server
 	ListenAddr string // LISTEN_ADDR — address to bind (default :8080)
+
+	// Feature flags
+	EnableSBOMCapability bool // ENABLE_SBOM_CAPABILITY — advertise SBOM in /metadata (Harbor v2.11+). Default true.
 }
 
 func Load() (Config, error) {
 	c := Config{
-		DevGuardAPIURL:     os.Getenv("DEVGUARD_API_URL"),
-		DevGuardAPIToken:   os.Getenv("DEVGUARD_API_TOKEN"),
-		DevGuardOrgSlug:    os.Getenv("DEVGUARD_ORG_SLUG"),
-		AdapterBearerToken: os.Getenv("ADAPTER_BEARER_TOKEN"),
-		ListenAddr:         os.Getenv("LISTEN_ADDR"),
+		DevGuardAPIURL:       os.Getenv("DEVGUARD_API_URL"),
+		DevGuardAPIToken:     os.Getenv("DEVGUARD_API_TOKEN"),
+		DevGuardOrgSlug:      os.Getenv("DEVGUARD_ORG_SLUG"),
+		AdapterBearerToken:   os.Getenv("ADAPTER_BEARER_TOKEN"),
+		ListenAddr:           os.Getenv("LISTEN_ADDR"),
+		EnableSBOMCapability: os.Getenv("ENABLE_SBOM_CAPABILITY") != "false",
 	}
 
 	if c.ListenAddr == "" {

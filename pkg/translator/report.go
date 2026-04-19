@@ -112,8 +112,10 @@ func translateVuln(dv devguard.DependencyVuln, devguardURL, orgSlug string) harb
 	}
 }
 
-// ToSbomReport builds a Harbor SBOM report from the raw CycloneDX SBOM bytes.
-func ToSbomReport(sbomBytes []byte, artifact harbor.Artifact) *harbor.HarborSbomReport {
+// ToSbomReport builds a Harbor SBOM report. mediaType must be
+// "application/spdx+json" (Harbor v2.12+ only stores SPDX accessories) or
+// "application/vnd.cyclonedx+json".
+func ToSbomReport(sbomBytes []byte, mediaType string, artifact harbor.Artifact) *harbor.HarborSbomReport {
 	var sbomData map[string]any
 	json.Unmarshal(sbomBytes, &sbomData)
 
@@ -121,7 +123,7 @@ func ToSbomReport(sbomBytes []byte, artifact harbor.Artifact) *harbor.HarborSbom
 		GeneratedAt: time.Now().UTC(),
 		Artifact:    artifact,
 		Scanner:     ScannerInfo(),
-		MediaType:   "application/vnd.cyclonedx+json",
+		MediaType:   mediaType,
 		SBOM:        sbomData,
 	}
 }

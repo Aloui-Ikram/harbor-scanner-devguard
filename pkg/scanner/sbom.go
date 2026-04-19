@@ -18,11 +18,21 @@ import (
 
 	"github.com/anchore/syft/syft"
 	"github.com/anchore/syft/syft/format/cyclonedxjson"
+	"github.com/anchore/syft/syft/format/spdxjson"
+	syftsbom "github.com/anchore/syft/syft/sbom"
 )
 
-// GenerateSBOM pulls a container image and produces a CycloneDX JSON SBOM.
-// The authorization token is used once for pulling and then discarded.
-func GenerateSBOM(ctx context.Context, registryURL, repository, digest, authorization string) ([]byte, error) {
+// SBOMs holds the generated SBOM in both supported formats.
+// CycloneDX is uploaded to DevGuard; SPDX is returned to Harbor (v2.12+ only supports SPDX).
+type SBOMs struct {
+	CycloneDX []byte
+	SPDX      []byte
+}
+
+// GenerateSBOM pulls a container image and produces CycloneDX + SPDX SBOMs from a
+// single syft analysis pass. The authorization token is used once for pulling
+// and then discarded.
+func GenerateSBOM(ctx context.Context, registryURL, repository, digest, authorization string) (*SBOMs, error) {
 	// Parse the registry URL to get host:port for the image reference.
 	// go-containerregistry needs a proper registry host (e.g. "localhost:80")
 	// otherwise "localhost/library/alpine" gets routed to Docker Hub.
@@ -48,13 +58,33 @@ func GenerateSBOM(ctx context.Context, registryURL, repository, digest, authoriz
 
 	slog.Info("generating SBOM", "ref", imageRef)
 
-	sbomBytes, err := generateCycloneDX(ctx, tmpFile)
+	src, err := syft.GetSource(
+		ctx,
+		tmpFile,
+		syft.DefaultGetSourceConfig().WithSources("docker-archive"),
+	)
 	if err != nil {
-		return nil, fmt.Errorf("generating CycloneDX SBOM: %w", err)
+		return nil, fmt.Errorf("creating syft source: %w", err)
+	}
+	defer src.Close()
+
+	sbom, err := syft.CreateSBOM(ctx, src, syft.DefaultCreateSBOMConfig())
+	if err != nil {
+		return nil, fmt.Errorf("creating SBOM: %w", err)
 	}
 
-	slog.Info("SBOM generated", "ref", imageRef, "size", len(sbomBytes))
-	return sbomBytes, nil
+	cdxBytes, err := encodeCycloneDX(sbom)
+	if err != nil {
+		return nil, fmt.Errorf("encoding CycloneDX: %w", err)
+	}
+
+	spdxBytes, err := encodeSPDX(sbom)
+	if err != nil {
+		return nil, fmt.Errorf("encoding SPDX: %w", err)
+	}
+
+	slog.Info("SBOM generated", "ref", imageRef, "cyclonedx_size", len(cdxBytes), "spdx_size", len(spdxBytes))
+	return &SBOMs{CycloneDX: cdxBytes, SPDX: spdxBytes}, nil
 }
 
 // registryHostFromURL extracts host:port from a registry URL.
@@ -160,34 +190,28 @@ func saveImageToTempTar(img v1.Image) (string, error) {
 	return path, nil
 }
 
-// generateCycloneDX runs syft on the docker-archive tarball and encodes as CycloneDX JSON.
-func generateCycloneDX(ctx context.Context, tarPath string) ([]byte, error) {
-	src, err := syft.GetSource(
-		ctx,
-		tarPath,
-		syft.DefaultGetSourceConfig().WithSources("docker-archive"),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("creating syft source: %w", err)
-	}
-	defer src.Close()
-
-	sbom, err := syft.CreateSBOM(ctx, src, syft.DefaultCreateSBOMConfig())
-	if err != nil {
-		return nil, fmt.Errorf("creating SBOM: %w", err)
-	}
-
+func encodeCycloneDX(sbom *syftsbom.SBOM) ([]byte, error) {
 	encoder, err := cyclonedxjson.NewFormatEncoderWithConfig(cyclonedxjson.EncoderConfig{
 		Version: "1.6",
 	})
 	if err != nil {
-		return nil, fmt.Errorf("creating CycloneDX encoder: %w", err)
+		return nil, err
 	}
-
 	var buf bytes.Buffer
 	if err := encoder.Encode(&buf, *sbom); err != nil {
-		return nil, fmt.Errorf("encoding SBOM: %w", err)
+		return nil, err
 	}
+	return buf.Bytes(), nil
+}
 
+func encodeSPDX(sbom *syftsbom.SBOM) ([]byte, error) {
+	encoder, err := spdxjson.NewFormatEncoderWithConfig(spdxjson.DefaultEncoderConfig())
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	if err := encoder.Encode(&buf, *sbom); err != nil {
+		return nil, err
+	}
 	return buf.Bytes(), nil
 }

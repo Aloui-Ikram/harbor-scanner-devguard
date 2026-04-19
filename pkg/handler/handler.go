@@ -33,35 +33,40 @@ type Handlers struct {
 
 // GetMetadata handles GET /api/v1/metadata
 func (h *Handlers) GetMetadata(w http.ResponseWriter, r *http.Request) {
-	meta := harbor.ScannerAdapterMetadata{
-		Scanner: translator.ScannerInfo(),
-		Capabilities: []harbor.ScannerCapability{
-			{
-				Type: "vulnerability",
-				ConsumesMIMETypes: []string{
-					"application/vnd.oci.image.manifest.v1+json",
-					"application/vnd.docker.distribution.manifest.v2+json",
-				},
-				ProducesMIMETypes: []string{
-					mimeVulnReport,
-				},
+	capabilities := []harbor.ScannerCapability{
+		{
+			Type: "vulnerability",
+			ConsumesMIMETypes: []string{
+				"application/vnd.oci.image.manifest.v1+json",
+				"application/vnd.docker.distribution.manifest.v2+json",
 			},
-			{
-				Type: "sbom",
-				ConsumesMIMETypes: []string{
-					"application/vnd.oci.image.manifest.v1+json",
-					"application/vnd.docker.distribution.manifest.v2+json",
-				},
-				ProducesMIMETypes: []string{
-					mimeSBOMReport,
-				},
-				AdditionalAttributes: map[string]any{
-					"sbom_media_types": []string{
-						"application/vnd.cyclonedx+json",
-					},
-				},
+			ProducesMIMETypes: []string{
+				mimeVulnReport,
 			},
 		},
+	}
+
+	if h.Cfg.EnableSBOMCapability {
+		capabilities = append(capabilities, harbor.ScannerCapability{
+			Type: "sbom",
+			ConsumesMIMETypes: []string{
+				"application/vnd.oci.image.manifest.v1+json",
+				"application/vnd.docker.distribution.manifest.v2+json",
+			},
+			ProducesMIMETypes: []string{
+				mimeSBOMReport,
+			},
+			AdditionalAttributes: map[string]any{
+				"sbom_media_types": []string{
+					"application/spdx+json",
+				},
+			},
+		})
+	}
+
+	meta := harbor.ScannerAdapterMetadata{
+		Scanner:      translator.ScannerInfo(),
+		Capabilities: capabilities,
 		Properties: map[string]string{
 			"harbor.scanner-adapter/scanner-type": "os-package-vulnerability",
 		},
@@ -117,9 +122,13 @@ func (h *Handlers) GetScanReport(w http.ResponseWriter, r *http.Request) {
 	case store.JobFinished:
 		accept := r.Header.Get("Accept")
 		if strings.Contains(accept, "sbom") && job.SBOMReport != nil {
-			writeJSON(w, http.StatusOK, job.SBOMReport)
+			w.Header().Set("Content-Type", mimeSBOMReport)
+			w.WriteHeader(http.StatusOK)
+			json.NewEncoder(w).Encode(job.SBOMReport)
 		} else {
-			writeJSON(w, http.StatusOK, job.Report)
+			w.Header().Set("Content-Type", mimeVulnReport)
+			w.WriteHeader(http.StatusOK)
+			json.NewEncoder(w).Encode(job.Report)
 		}
 	case store.JobFailed:
 		writeError(w, http.StatusInternalServerError, job.Error)
@@ -142,8 +151,9 @@ func (h *Handlers) Readyz(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) runScan(scanID string, req harbor.ScanRequest, authorization string) {
 	registryURL := req.Registry.URL
 
-	// Step 1: Pull image and generate CycloneDX SBOM
-	sbomBytes, err := scanner.GenerateSBOM(
+	// Step 1: Pull image and generate SBOM in both CycloneDX (for DevGuard)
+	// and SPDX (for Harbor — v2.12 only stores SPDX accessory artifacts).
+	sboms, err := scanner.GenerateSBOM(
 		context.Background(),
 		registryURL,
 		req.Artifact.Repository,
@@ -157,6 +167,7 @@ func (h *Handlers) runScan(scanID string, req harbor.ScanRequest, authorization 
 		h.Store.Fail(scanID, "SBOM generation failed: "+err.Error())
 		return
 	}
+	sbomBytes := sboms.CycloneDX
 
 	// Step 2: Derive DevGuard asset mapping from Harbor repository path
 	project, asset := splitRepository(req.Artifact.Repository)
@@ -196,8 +207,8 @@ func (h *Handlers) runScan(scanID string, req harbor.ScanRequest, authorization 
 		}
 	}
 
-	// Step 6: Build SBOM report for Harbor
-	sbomReport := translator.ToSbomReport(sbomBytes, req.Artifact)
+	// Step 6: Build SBOM report for Harbor (SPDX — Harbor v2.12 only handles SPDX accessories)
+	sbomReport := translator.ToSbomReport(sboms.SPDX, "application/spdx+json", req.Artifact)
 
 	// Step 7: Cosign-sign the SBOM and create attestation in DevGuard (non-fatal)
 	attestation := translator.BuildAttestation(
