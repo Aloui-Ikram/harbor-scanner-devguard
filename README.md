@@ -340,6 +340,48 @@ Once these 3 steps are done, everything is automatic:
 - **Results appear** in both Harbor's vulnerability tab and DevGuard's dashboard
 - **No database access, no CLI tools, no manual steps** required for day-to-day use
 
+### Local Helm testing with kind
+
+To smoke-test the chart without a real cluster, use [`kind`](https://kind.sigs.k8s.io/):
+
+```bash
+# 1. Create a local cluster
+kind create cluster --name harbor-scanner
+
+# 2. Build the image and load it into kind
+docker build -t harbor-scanner-devguard:latest .
+kind load docker-image harbor-scanner-devguard:latest --name harbor-scanner
+
+# 3. Create namespace + secret (placeholder token is fine for smoke-testing)
+kubectl create namespace scanner
+kubectl -n scanner create secret generic devguard-creds \
+  --from-literal=DEVGUARD_API_TOKEN='placeholder-token' \
+  --from-literal=ADAPTER_BEARER_TOKEN='test-secret-123'
+
+# 4. Install the chart
+helm install scanner ./deploy/helm \
+  --namespace scanner \
+  --set image.repository=harbor-scanner-devguard \
+  --set image.tag=latest \
+  --set image.pullPolicy=Never \
+  --set devguard.apiURL=http://placeholder.devguard.local \
+  --set devguard.orgSlug=test-org \
+  --set existingSecret=devguard-creds
+
+# 5. Verify the metadata endpoint
+kubectl -n scanner port-forward svc/scanner-harbor-scanner-devguard 8080:8080 &
+curl -s http://localhost:8080/probe/healthz                                   # -> ok
+curl -s http://localhost:8080/api/v1/metadata \
+  -H "Authorization: Bearer test-secret-123" | jq .scanner.name               # -> "DevGuard"
+
+# 6. Cleanup
+helm -n scanner uninstall scanner
+kubectl delete namespace scanner
+kind delete cluster --name harbor-scanner
+```
+
+The pod will run (and `/probe/healthz` + `/api/v1/metadata` will respond), but actual scans require a real DevGuard endpoint + PAT.
+
 ## Asset Mapping
 
 The adapter maps Harbor artifacts to DevGuard assets:
